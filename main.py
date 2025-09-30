@@ -11,6 +11,7 @@ import os
 import telebot.apihelper
 import asyncio
 from playwright.async_api import async_playwright
+from datetime import datetime, timedelta
 
 
 # Configure logging - disable httpx logs
@@ -1003,6 +1004,132 @@ def synnex(imei):
         return True
     return False
 
+def digiworld(serial_number):
+    """
+    Check warranty status using Digiworld API
+    Returns a dictionary with warranty status and details
+    """
+    url = "https://ict.digiworld.com.vn/index.php?module=search&view=serial&task=fetch_pages&raw=1"
+    
+    headers = {
+        'sec-ch-ua-platform': '"Windows"',
+        'X-Requested-With': 'XMLHttpRequest',
+        'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/140.0.0.0 Safari/537.36',
+        'Accept': 'text/html, */*; q=0.01',
+        'sec-ch-ua': '"Chromium";v="140", "Not=A?Brand";v="24", "Google Chrome";v="140"',
+        'Content-Type': 'application/x-www-form-urlencoded; charset=UTF-8',
+        'sec-ch-ua-mobile': '?0',
+        'Sec-Fetch-Site': 'same-origin',
+        'Sec-Fetch-Mode': 'cors',
+        'Sec-Fetch-Dest': 'empty',
+        'host': 'ict.digiworld.com.vn',
+        'Cookie': 'PHPSESSID=1euetqh0b56trb8jgkh85oh1c1'
+    }
+    
+    data = {
+        'page': '0',
+        'serial_number': serial_number
+    }
+    
+    try:
+        with httpx.Client(timeout=30.0) as client:
+            response = client.post(url, headers=headers, data=data)
+            
+        if response.status_code == 200:
+            # Parse response to check warranty status
+            response_text = response.text.lower()
+            
+            # Check if product was found
+            if 'không tìm thấy' in response_text or 'not found' in response_text:
+                return {
+                    'has_warranty': False,
+                    'status': 'Không tìm thấy thông tin',
+                    'message': 'Không tìm thấy thông tin bảo hành cho serial này'
+                }
+            
+            # Look for warranty expiration date in the response
+            # Try to extract date information from the response
+            import re
+            
+            # Look for date patterns in various formats
+            date_patterns = [
+                r'(\d{1,2})[\/\-](\d{1,2})[\/\-](\d{4})',  # DD/MM/YYYY or DD-MM-YYYY
+                r'(\d{4})[\/\-](\d{1,2})[\/\-](\d{1,2})',  # YYYY/MM/DD or YYYY-MM-DD
+                r'(\d{1,2})\/(\d{1,2})\/(\d{4})',          # DD/MM/YYYY
+                r'(\d{2,4})-(\d{1,2})-(\d{1,2})'           # YYYY-MM-DD
+            ]
+            
+            warranty_end_date = None
+            
+            for pattern in date_patterns:
+                matches = re.findall(pattern, response.text)
+                if matches:
+                    # Try to parse the first date found as warranty end date
+                    try:
+                        date_parts = matches[0]
+                        # Assume format is DD/MM/YYYY or similar
+                        if len(date_parts[0]) == 4:  # YYYY format
+                            year, month, day = int(date_parts[0]), int(date_parts[1]), int(date_parts[2])
+                        else:  # DD/MM/YYYY format
+                            day, month, year = int(date_parts[0]), int(date_parts[1]), int(date_parts[2])
+                        
+                        warranty_end_date = datetime(year, month, day)
+                        break
+                    except (ValueError, IndexError):
+                        continue
+            
+            # Get current date
+            current_date = datetime.now()
+            
+            # Determine warranty status
+            if warranty_end_date:
+                if current_date <= warranty_end_date:
+                    days_left = (warranty_end_date - current_date).days
+                    return {
+                        'has_warranty': True,
+                        'status': 'Còn bảo hành',
+                        'warranty_end_date': warranty_end_date.strftime('%d/%m/%Y'),
+                        'days_left': days_left,
+                        'message': f'Còn bảo hành đến {warranty_end_date.strftime("%d/%m/%Y")} ({days_left} ngày)'
+                    }
+                else:
+                    days_expired = (current_date - warranty_end_date).days
+                    return {
+                        'has_warranty': False,
+                        'status': 'Hết bảo hành',
+                        'warranty_end_date': warranty_end_date.strftime('%d/%m/%Y'),
+                        'days_expired': days_expired,
+                        'message': f'Hết bảo hành từ {warranty_end_date.strftime("%d/%m/%Y")} ({days_expired} ngày trước)'
+                    }
+            else:
+                # If we can't find warranty date but response is successful, assume has warranty
+                if 'bảo hành' in response_text or 'warranty' in response_text:
+                    return {
+                        'has_warranty': True,
+                        'status': 'Có bảo hành',
+                        'message': 'Tìm thấy thông tin bảo hành nhưng không xác định được ngày hết hạn'
+                    }
+                else:
+                    return {
+                        'has_warranty': False,
+                        'status': 'Không có bảo hành',
+                        'message': 'Không tìm thấy thông tin bảo hành'
+                    }
+        else:
+            return {
+                'has_warranty': False,
+                'status': 'Lỗi kết nối',
+                'message': f'Lỗi API: {response.status_code}'
+            }
+            
+    except Exception as e:
+        logger.error(f"Error checking Digiworld for serial {serial_number}: {str(e)}")
+        return {
+            'has_warranty': False,
+            'status': 'Lỗi',
+            'message': f'Lỗi khi kiểm tra: {str(e)}'
+        }
+
 
 # Thiết lập proxy
 telebot.apihelper.proxy = {
@@ -1010,7 +1137,7 @@ telebot.apihelper.proxy = {
     'https': 'http://hrrUc561M:RKvf4S45C@166.1.244.179:63702'
 }
 # Telegram bot setup
-TOKEN = "7451670451:AAENVFzF6vOaSaMn5-Na0D5IzsU3bmoIENc"
+TOKEN = "7472642796:AAF7_nId40cA-_EIUO24D_KWIOi_zX2Ha1Q"
 bot = telebot.TeleBot(TOKEN)
 
 # Individual service check functions with consistent error handling
@@ -1063,18 +1190,31 @@ def check_synnex(imei):
         logger.error(f"Error checking SynnexFPT for IMEI {imei}: {str(e)}")
         return False
 
+def check_digiworld(serial_number):
+    try:
+        result = digiworld(serial_number)
+        return result
+    except Exception as e:
+        logger.error(f"Error checking Digiworld for serial {serial_number}: {str(e)}")
+        return {
+            'has_warranty': False,
+            'status': 'Lỗi',
+            'message': f'Lỗi khi kiểm tra: {str(e)}'
+        }
+
 def check_imei(imei):
     """Check an IMEI with all services concurrently and return the results"""
-    results = {"fpt": False, "tgdd": False, "future_mediamart": False, "hoangha": False, "synnex": False}
+    results = {"fpt": False, "tgdd": False, "future_mediamart": False, "hoangha": False, "synnex": False, "digiworld": None}
     
     # Use ThreadPoolExecutor to run all checks in parallel
-    with concurrent.futures.ThreadPoolExecutor(max_workers=4) as executor:
+    with concurrent.futures.ThreadPoolExecutor(max_workers=6) as executor:
         # Submit all tasks
         future_fpt = executor.submit(check_fpt, imei)
         future_tgdd = executor.submit(check_tgdd, imei)
         future_mediamart = executor.submit(check_mediamart, imei)
         future_hoangha = executor.submit(check_hoangha, imei)
         future_synnex = executor.submit(check_synnex, imei)
+        future_digiworld = executor.submit(check_digiworld, imei)
         
         # Get results as they complete
         results["fpt"] = future_fpt.result()
@@ -1082,6 +1222,7 @@ def check_imei(imei):
         results["mediamart"] = future_mediamart.result()
         results["hoangha"] = future_hoangha.result()
         results["synnex"] = future_synnex.result()
+        results["digiworld"] = future_digiworld.result()
     
     return results
 
@@ -1105,7 +1246,7 @@ def handle_help(message):
 <b>Cách sử dụng:</b>
 • Gửi một IMEI để kiểm tra (mỗi IMEI sẽ tiêu thụ 1 credit)
 • Có thể gửi nhiều IMEI cùng lúc, mỗi IMEI trên một dòng riêng
-• Bot sẽ kiểm tra trên các hệ thống: FPT, Thế Giới Di Động, Hoàng Hà và SynnexFPT
+• Bot sẽ kiểm tra trên các hệ thống: FPT, Thế Giới Di Động, Hoàng Hà, SynnexFPT và Digiworld
 
     """
     bot.send_message(
@@ -1144,7 +1285,7 @@ def handle_balance(message):
 @bot.message_handler(commands=['start'])
 def handle_start(message):
     """Handle the /start command and display advertisement"""
-    ad_text = "🤖 BOT KIỂM TRA IMEI - FPT, HoangHa, TGDD, Mediamart SynnexFPT"
+    ad_text = "🤖 BOT KIỂM TRA IMEI - FPT, HoangHa, TGDD, Mediamart, SynnexFPT, Digiworld"
     bot.send_message(message.chat.id, ad_text)
     # Also show help message
     handle_help(message)
@@ -1328,7 +1469,19 @@ def process_imei_batch(imeis: List[str], chat_id: int, user_id: int):
                 response += f"TGDD: {'✅ Có bảo hành' if results['tgdd'] else '❌ Không tìm thấy'}\n"
                 response += f"MediaMart: {'✅ Có bảo hành' if results['mediamart'] else '❌ Không tìm thấy'}\n"
                 response += f"HoangHa: {'✅ Có bảo hành' if results['hoangha'] else '❌ Không tìm thấy'}\n"
-                response += f"SynnexFPT: {'✅ Có bảo hành' if results['synnex'] else '❌ Không tìm thấy'}"
+                response += f"SynnexFPT: {'✅ Có bảo hành' if results['synnex'] else '❌ Không tìm thấy'}\n"
+                
+                # Handle Digiworld result with simplified display
+                digiworld_result = results['digiworld']
+                if digiworld_result and isinstance(digiworld_result, dict):
+                    # Show "Có bảo hành" if any warranty info found (even if expired)
+                    # Only show "Không tìm thấy" if truly no info found
+                    if digiworld_result['status'] in ['Không tìm thấy thông tin', 'Lỗi kết nối', 'Lỗi']:
+                        response += f"Digiworld: ❌ Không tìm thấy"
+                    else:
+                        response += f"Digiworld: ✅ Có bảo hành"
+                else:
+                    response += "Digiworld: ❌ Không tìm thấy"
                 
                 # Send the response for this IMEI
                 bot.send_message(chat_id, response, parse_mode='HTML')
